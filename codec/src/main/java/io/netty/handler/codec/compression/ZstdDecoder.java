@@ -19,10 +19,12 @@ import com.github.luben.zstd.ZstdInputStreamNoFinalizer;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.ByteToMessageDecoder;
+import io.netty.util.internal.ObjectUtil;
 
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.util.List;
 
 /**
@@ -39,9 +41,17 @@ public final class ZstdDecoder extends ByteToMessageDecoder {
         }
     }
 
+    private static final int DEFAULT_MAX_FORWARD_BYTES = CompressionUtil.DEFAULT_MAX_FORWARD_BYTES;
+    // Output buffer size while maxForwardBytes is zero or negative: such a threshold forwards every buffer that has
+    // content, but cannot size one.
+    static final int DEFAULT_OUTPUT_BUFFER_SIZE = 64 * 1024;
+
+    private final int maxForwardBytes;
+    private final int outputBufferSize;
     private final MutableByteBufInputStream inputStream = new MutableByteBufInputStream();
     private ZstdInputStreamNoFinalizer zstdIs;
 
+    private boolean needsRead;
     private State currentState = State.DECOMPRESS_DATA;
 
     /**
@@ -52,34 +62,75 @@ public final class ZstdDecoder extends ByteToMessageDecoder {
         CORRUPTED
     }
 
+    /**
+     * Creates a new instance which forwards the decompressed data in buffers of at most 4 MiB.
+     */
+    public ZstdDecoder() {
+        this(4 * 1024 * 1024);
+    }
+
+    /**
+     * Creates a new instance.
+     *
+     * @param maximumAllocationSize the maximum size of a single output buffer, in bytes. Decompressed data is
+     *                              forwarded to the next handler as soon as a buffer reaches this size, so the
+     *                              memory held at once stays bounded. {@code 0} uses the default threshold.
+     */
+    public ZstdDecoder(int maximumAllocationSize) {
+        this(maximumAllocationSize, DEFAULT_MAX_FORWARD_BYTES);
+    }
+
+    // Package-private for testing, as the default is read from a system property once per JVM.
+    ZstdDecoder(int maximumAllocationSize, int defaultMaxForwardBytes) {
+        ObjectUtil.checkPositiveOrZero(maximumAllocationSize, "maximumAllocationSize");
+        this.maxForwardBytes = maximumAllocationSize > 0 ? maximumAllocationSize : defaultMaxForwardBytes;
+        this.outputBufferSize = maxForwardBytes > 0 ? maxForwardBytes : DEFAULT_OUTPUT_BUFFER_SIZE;
+    }
+
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
+        needsRead = true;
         try {
             if (currentState == State.CORRUPTED) {
                 in.skipBytes(in.readableBytes());
+
                 return;
             }
-            final int compressedLength = in.readableBytes();
-
             inputStream.current = in;
 
             ByteBuf outBuffer = null;
+
+            final int compressedLength = in.readableBytes();
             try {
+                long uncompressedLength = frameContentSize(in);
+                if (uncompressedLength <= 0) {
+                    // Let's start with the compressedLength * 2 as often we will not have everything
+                    // we need in the in buffer and don't want to reserve too much memory.
+                    uncompressedLength = compressedLength * 2L;
+                }
+
                 int w;
                 do {
                     if (outBuffer == null) {
-                        // Let's start with the compressedLength * 2 as often we will not have everything
-                        // we need in the in buffer and don't want to reserve too much memory.
-                        outBuffer = ctx.alloc().heapBuffer(compressedLength * 2);
+                        // The frame content size is read from the (untrusted) frame header, so never use it
+                        // to size the buffer beyond what we forward in one go.
+                        outBuffer = ctx.alloc().heapBuffer((int) Math.min(outputBufferSize, uncompressedLength));
                     }
                     do {
                         w = outBuffer.writeBytes(zstdIs, outBuffer.writableBytes());
-                    } while (w != -1 && outBuffer.isWritable());
-                    if (outBuffer.isReadable()) {
-                        out.add(outBuffer);
+                    } while (w > 0 && outBuffer.isWritable());
+                    if (outBuffer.isReadable() &&
+                            (!outBuffer.isWritable() || outBuffer.readableBytes() >= maxForwardBytes)) {
+                        needsRead = false;
+                        ctx.fireChannelRead(outBuffer);
                         outBuffer = null;
                     }
-                } while (w != -1);
+                } while (w > 0);
+                if (outBuffer != null && outBuffer.isReadable()) {
+                    needsRead = false;
+                    ctx.fireChannelRead(outBuffer);
+                    outBuffer = null;
+                }
             } finally {
                 if (outBuffer != null) {
                     outBuffer.release();
@@ -91,6 +142,35 @@ public final class ZstdDecoder extends ByteToMessageDecoder {
         } finally {
             inputStream.current = null;
         }
+    }
+
+    /**
+     * Returns the content size declared in the header of the frame that starts at the reader index of {@code in},
+     * or a value {@code <= 0} if it is unknown.
+     */
+    private static long frameContentSize(ByteBuf in) {
+        if (in.hasArray()) {
+            return com.github.luben.zstd.Zstd.getFrameContentSize(
+                    in.array(), in.arrayOffset() + in.readerIndex(), in.readableBytes());
+        }
+        if (in.isDirect()) {
+            ByteBuffer nioBuffer = CompressionUtil.safeNioBuffer(in, in.readerIndex(), in.readableBytes());
+            if (nioBuffer.isDirect()) {
+                return com.github.luben.zstd.Zstd.getFrameContentSize(nioBuffer);
+            }
+        }
+        return -1;
+    }
+
+    @Override
+    public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+        // Discard bytes of the cumulation buffer if needed.
+        discardSomeReadBytes();
+
+        if (needsRead && !ctx.channel().config().isAutoRead()) {
+            ctx.read();
+        }
+        ctx.fireChannelReadComplete();
     }
 
     @Override
