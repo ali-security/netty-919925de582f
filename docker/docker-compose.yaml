@@ -12,6 +12,7 @@ services:
     image: netty:default
     depends_on: [runtime-setup]
     environment:
+      - CI
       - GPG_KEYNAME
       - GPG_PASSPHRASE
       - GPG_PRIVATE_KEY
@@ -25,7 +26,7 @@ services:
 
   build-leak:
     <<: *common
-    command: /bin/bash -cl "./mvnw -B -ntp -Pleak clean install -Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+    command: /bin/bash -cl "./mvnw -B -ntp -Pleak clean install -Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora ${SEAL_MVN_ARGS:-}"
 
   build:
     <<: *common
@@ -64,11 +65,11 @@ services:
 
   build-leak-boringssl-static:
     <<: *common
-    command: /bin/bash -cl "./mvnw -B -ntp -Pboringssl,leak clean install -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true"
+    command: /bin/bash -cl "./mvnw -B -ntp -Pboringssl,leak clean install -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true ${SEAL_MVN_ARGS:-}"
 
   build-leak-adaptive:
     <<: *common
-    command: /bin/bash -cl "./mvnw -B -ntp -Pboringssl,leak clean install -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dio.netty.allocator.type=adaptive"
+    command: /bin/bash -cl "./mvnw -B -ntp -Pboringssl,leak clean install -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dio.netty.allocator.type=adaptive ${SEAL_MVN_ARGS:-}"
 
   build-boringssl-snapshot:
     <<: *common

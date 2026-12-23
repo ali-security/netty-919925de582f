@@ -29,7 +29,11 @@ ENV JAVA_VERSION $java_version
 
 # Installing Java removing some unnecessary SDKMAN files
 RUN bash -c "source $HOME/.sdkman/bin/sdkman-init.sh && \
-    yes | sdk install java $JAVA_VERSION && \
+    if [ $JAVA_VERSION = 20.3.6.r11-grl ]; then \
+      curl -fsSL -o /tmp/graalvm.tar.gz https://github.com/graalvm/graalvm-ce-builds/releases/download/vm-20.3.6/graalvm-ce-java11-linux-amd64-20.3.6.tar.gz && \
+      mkdir -p /opt/graalvm && tar --no-same-owner -xzf /tmp/graalvm.tar.gz -C /opt/graalvm --strip-components=1 && rm -f /tmp/graalvm.tar.gz && \
+      echo n | sdk install java $JAVA_VERSION /opt/graalvm && ln -sfn /opt/graalvm $HOME/.sdkman/candidates/java/current ; \
+    else yes | sdk install java $JAVA_VERSION ; fi && \
     rm -rf $HOME/.sdkman/archives/* && \
     rm -rf $HOME/.sdkman/tmp/*"
 
@@ -41,4 +45,4 @@ RUN yum clean all && \
     rm -rf /var/cache/yum
 
 # when the JDK is GraalVM install native-image
-RUN if [ -O /root/.sdkman/candidates/java/current/bin/gu ]; then /root/.sdkman/candidates/java/current/bin/gu install native-image; else echo "Not GraalVM, skip installation of native-image" ; fi
+RUN if [ -O /root/.sdkman/candidates/java/current/bin/gu ]; then curl -fsSL -o /tmp/native-image.jar https://github.com/graalvm/graalvm-ce-builds/releases/download/vm-20.3.6/native-image-installable-svm-java11-linux-amd64-20.3.6.jar && /root/.sdkman/candidates/java/current/bin/gu install -L /tmp/native-image.jar && rm -f /tmp/native-image.jar; else echo "Not GraalVM, skip installation of native-image" ; fi

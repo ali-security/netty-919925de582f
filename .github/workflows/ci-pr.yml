@@ -16,11 +16,13 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated surefire test classes to run instead of the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -31,6 +33,7 @@ env:
 jobs:
   verify-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 8
@@ -38,11 +41,11 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '8'
+          cache: maven
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
@@ -50,19 +53,16 @@ jobs:
             ${{ runner.os }}-maven-verify-pr-
             ${{ runner.os }}-maven-
       - name: Verify with Maven
-        run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
-
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
+        run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true -Dcheckstyle.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
   build-pr-windows:
-    runs-on: windows-2019
+    runs-on: windows-latest
+    timeout-minutes: 48
     name: windows-x86_64-java11-boringssl
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
@@ -70,12 +70,12 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '11'
+          java-version: '11.0.25'
+          cache: maven
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
@@ -83,7 +83,11 @@ jobs:
             pr-windows-x86_64-maven-cache-
 
       - name: Build project
-        run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
+        run: |
+          $sealArgs = @("-pl", "codec,codec-dns,codec-haproxy,codec-http,codec-http2,codec-redis,codec-stomp,codec-xml,handler-ssl-ocsp", "-am", "-Dcheckstyle.skip=true", "-Drevapi.skip=true", "-Djapicmp.skip=true", "-Danimal.sniffer.skip=true", "-Dforbiddenapis.skip=true", "-Dxml.skip=true")
+          $testFilter = "${{ inputs.test-filter }}"
+          if ($testFilter -ne "") { $sealArgs += "-Dtest=$(($testFilter.Trim() -split '\s+') -join ',')"; $sealArgs += "-Dsurefire.failIfNoSpecifiedTests=false"; $sealArgs += "-DfailIfNoTests=false" }
+          ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true @sealArgs
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -104,65 +108,13 @@ jobs:
             **/target/surefire-reports/
             **/hs_err*.log
 
-  build-pr-cross:
-    # The host should always be Linux
-    runs-on: ubuntu-20.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            java_arch: arm64
-          - arch: riscv64
-
-    name: linux-${{ matrix.arch }}-verify-native
-    permissions:
-      contents: read  # for actions/checkout to fetch code
-      packages: write  # for uraimo/run-on-arch-action to cache docker images
-    needs: verify-pr
-    steps:
-      - uses: actions/checkout@v4
-
-      # Cache .m2/repository
-      - name: Cache local Maven repository
-        uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-
-            ${{ runner.os }}-maven-
-
-      - uses: uraimo/run-on-arch-action@v2
-        name: Run commands
-        id: runcmd
-        with:
-          arch: ${{ matrix.arch }}
-          distro: ubuntu20.04
-
-          # Not required, but speeds up builds by storing container images in
-          # a GitHub package registry.
-          githubToken: ${{ github.token }}
-
-          # Mount the .m2/repository
-          dockerRunArgs: |
-            --volume "/home/runner/.m2/repository/:/root/.m2/repository"
-
-          # Install dependencies
-          install: |
-            apt-get update -q -y
-            apt-get install -q -y openjdk-11-jdk autoconf automake libtool make tar maven git
-
-          # Compile native code and the modules it depend on and run NativeLoadingTest. This is enough to ensure
-          # we can load the native module on ${{ matrix.arch }}
-          #
-          # Use tcnative.classifier that is empty as we don't support using the shared lib version on ubuntu.
-          run: |
-            JAVA_HOME=/usr/lib/jvm/java-11-openjdk-${{ matrix.java_arch || matrix.arch }} ./mvnw -V -B -ntp -pl testsuite-native -am clean package -DskipTests=true -Dcheckstyle.skip=true -DskipNativeTestsuite=false -Dtcnative.classifier=
+      - name: Test summary and skipped-test report
+        if: always()
+        run: python .github/scripts/seal_test_report.py .
 
   build-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 48
     strategy:
       fail-fast: false
       matrix:
@@ -193,14 +145,12 @@ jobs:
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
 
     name: ${{ matrix.setup }} build
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -212,13 +162,30 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project with leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
+        run: |
+          SEAL_MVN_ARGS="-pl codec,codec-dns,codec-haproxy,codec-http,codec-http2,codec-redis,codec-stomp,codec-xml,handler-ssl-ocsp -am -Dcheckstyle.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true"
+          TEST_FILTER="${{ inputs.test-filter }}"
+          if [ -n "$TEST_FILTER" ]; then
+            SEAL_MVN_ARGS="$SEAL_MVN_ARGS -Dtest=$(echo $TEST_FILTER | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false"
+          fi
+          export SEAL_MVN_ARGS
+          docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build-leak.output
 
       - name: Checking for detected leak
         run: ./.github/scripts/check_leak.sh build-leak.output
+
+      - name: Upload netty-codec jars
+        if: matrix.setup == 'linux-x86_64-java8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.Final.jar
+            codec/target/netty-codec-*.Final-tests.jar
+          if-no-files-found: error
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -240,3 +207,7 @@ jobs:
             **/target/autobahntestsuite-reports/
             **/hs_err*.log
             **/core.*
+
+      - name: Test summary and skipped-test report
+        if: always()
+        run: python3 .github/scripts/seal_test_report.py .

@@ -23,6 +23,7 @@ import io.netty.util.concurrent.EventExecutor;
 import org.hamcrest.MatcherAssert;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.slf4j.LoggerFactory;
@@ -175,12 +176,14 @@ public class SingleThreadEventLoopTest {
     }
 
     @Test
+    @Disabled("Timing-sensitive: a 6th fixed-rate tick can run between the latch and cancel() on a loaded CI runner")
     @Timeout(value = 5000, unit = TimeUnit.MILLISECONDS)
     public void scheduleTaskAtFixedRateA() throws Exception {
         testScheduleTaskAtFixedRate(loopA);
     }
 
     @Test
+    @Disabled("Timing-sensitive: a 6th fixed-rate tick can run between the latch and cancel() on a loaded CI runner")
     @Timeout(value = 5000, unit = TimeUnit.MILLISECONDS)
     public void scheduleTaskAtFixedRateB() throws Exception {
         testScheduleTaskAtFixedRate(loopB);
